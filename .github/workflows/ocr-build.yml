@@ -10,7 +10,7 @@ on:
 permissions: {}
 jobs:
   ocr:
-    runs-on: windows-2025
+    runs-on: windows-2022
     timeout-minutes: 55
     steps:
       - name: Pinned public sources, synthetic test, optional isolated build
@@ -66,6 +66,22 @@ jobs:
              with out.open("xb") as f:f.write(b)
            require(inp.read()==b"","trailing objects")
            return sha("".join(lines).encode("ascii")), "".join(lines)
+          def compiler_instance(cmake,vswhere,env,report):
+           generator="Visual Studio 17 2022"
+           capabilities=cmd([cmake,"-E","capabilities"],env=env)
+           (report/"cmake-capabilities.json").write_bytes(capabilities)
+           require(any(g.get("name")==generator for g in json.loads(capabilities)["generators"]),"expected CMake VS2022 generator unavailable")
+           require(vswhere.is_file(),"vswhere not available")
+           raw=cmd([vswhere,"-latest","-products","*","-version","[17.0,18.0)","-requires","Microsoft.VisualStudio.Component.VC.Tools.x86.x64","-format","json","-utf8"],env=env)
+           (report/"vswhere.json").write_bytes(raw)
+           instances=json.loads(raw)
+           require(isinstance(instances,list) and len(instances)==1,"one VS2022 x64 VC instance required")
+           info=instances[0]
+           require(str(info.get("installationVersion","")).split(".")[0]=="17","unexpected VS instance version")
+           require(info.get("isComplete") is True and info.get("isLaunchable") is True,"VS instance incomplete")
+           instance=P(info["installationPath"])
+           require(instance.is_absolute() and instance.is_dir(),"VS instance path unavailable")
+           return generator,instance,info["installationVersion"]
           def main():
            root=P(os.environ["RUNNER_TEMP"])/"ocr-ci";root.mkdir()
            report=root/"report";report.mkdir()
@@ -89,6 +105,22 @@ jobs:
             log("PUBLIC OCR LAB ONLY. NO KANZLEISOFTWARE, NO MANDATE DATA, NO DEPLOYMENT.")
             log("RUN "+os.environ.get("GITHUB_RUN_ID","")+" WORKFLOW COMMIT "+os.environ.get("GITHUB_SHA",""))
             require(os.name=="nt","Windows VM required")
+            # Execute only a synthetic compiler capability test first, with clean package discovery.
+            cmake=shutil.which("cmake");require(cmake,"cmake missing")
+            buildenv={k:v for k,v in os.environ.items() if not re.search(r"TOKEN|SECRET|PASSWORD|CREDENTIAL|^CMAKE_|^VCPKG_|^GIT_|^CL$|^_CL_$|^LINK$|^_LINK_$|^INCLUDE$|^LIB$|^LIBPATH$",k,re.I)}
+            log("RUNNER IMAGE "+os.environ.get("ImageOS","unknown")+" "+os.environ.get("ImageVersion","unknown"))
+            log(cmd([cmake,"--version"],env=buildenv).decode().splitlines()[0])
+            vswhere=P(os.environ["ProgramFiles(x86)"])/"Microsoft Visual Studio/Installer/vswhere.exe"
+            generator,instance,version=compiler_instance(cmake,vswhere,buildenv,report)
+            log("VERIFIED TOOLCHAIN SELECTION "+generator+" "+version)
+            base=[cmake,"-G",generator,"-A","x64","-DCMAKE_GENERATOR_INSTANCE:PATH="+str(instance),"-DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF","-DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF","-DCMAKE_DISABLE_FIND_PACKAGE_PkgConfig=TRUE","-DCMAKE_POLICY_DEFAULT_CMP0091=NEW","-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded"]
+            src=root/"synthetic";src.mkdir();(src/"probe.c").write_text("#include <windows.h>\nint main(void){return GetCurrentProcessId()==0;}\n",encoding="ascii")
+            (src/"CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.22)\nproject(OcrToolProbe LANGUAGES C)\nadd_executable(probe probe.c)\n",encoding="ascii")
+            b=root/"synthetic-build"
+            step("synthetic-configure",base+["-S",src,"-B",b],buildenv,180)
+            step("synthetic-build",[cmake,"--build",b,"--config","Release","--parallel","2"],buildenv,180)
+            require((b/"Release/probe.exe").is_file(),"synthetic output absent")
+            log("SYNTHETIC BUILD PASS (exe not started)")
             config=root/"empty-git-config";config.touch();template=root/"empty-template";template.mkdir()
             git_env={k:v for k,v in os.environ.items() if not k.startswith("GIT_")}
             git_env.update(GIT_CONFIG_NOSYSTEM="1",GIT_CONFIG_GLOBAL=str(config),GIT_TERMINAL_PROMPT="0",GCM_INTERACTIVE="Never",GIT_ALLOW_PROTOCOL="https",GIT_NO_LAZY_FETCH="1",GIT_LFS_SKIP_SMUDGE="1")
@@ -132,18 +164,6 @@ jobs:
               (report/(name+"-source-sha256.txt")).write_text(lines,encoding="ascii",newline="\n")
               log(f"{name} {meta['files']} regular files exact SHA256 tree manifest {digest}; NO SUBMODULES")
             require(b"if (nbytes > MaxArraySize)" in (root/"leptonica/src/bytearray.c").read_bytes(),"expected fixed source absent")
-            # Execute only a synthetic compiler capability test first, with clean package discovery.
-            cmake=shutil.which("cmake");require(cmake,"cmake missing")
-            log(cmd([cmake,"--version"]).decode().splitlines()[0])
-            buildenv={k:v for k,v in os.environ.items() if not re.search(r"TOKEN|SECRET|PASSWORD|CREDENTIAL|^CMAKE_|^VCPKG_|^GIT_|^CL$|^_CL_$|^LINK$|^_LINK_$|^INCLUDE$|^LIB$|^LIBPATH$",k,re.I)}
-            base=[cmake,"-G","Visual Studio 17 2022","-A","x64","-DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF","-DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF","-DCMAKE_DISABLE_FIND_PACKAGE_PkgConfig=TRUE","-DCMAKE_POLICY_DEFAULT_CMP0091=NEW","-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded"]
-            src=root/"synthetic";src.mkdir();(src/"probe.c").write_text("#include <windows.h>\nint main(void){return GetCurrentProcessId()==0;}\n",encoding="ascii")
-            (src/"CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.22)\nproject(OcrToolProbe LANGUAGES C)\nadd_executable(probe probe.c)\n",encoding="ascii")
-            b=root/"synthetic-build"
-            step("synthetic-configure",base+["-S",src,"-B",b],buildenv,180)
-            step("synthetic-build",[cmake,"--build",b,"--config","Release","--parallel","2"],buildenv,180)
-            require((b/"Release/probe.exe").is_file(),"synthetic output absent")
-            log("SYNTHETIC BUILD PASS (exe not started)")
             if os.environ.get("BUILD_CANDIDATE","false")!="true":
              log("RESULT: SOURCE AND TOOLCHAIN PROBE PASS; NO OCR BUILD")
              return
@@ -190,3 +210,4 @@ jobs:
           path: ${{ runner.temp }}/ocr-ci/report
           if-no-files-found: warn
           retention-days: 7
+
