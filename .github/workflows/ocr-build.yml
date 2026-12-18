@@ -93,12 +93,12 @@ jobs:
             git_env={k:v for k,v in os.environ.items() if not k.startswith("GIT_")}
             git_env.update(GIT_CONFIG_NOSYSTEM="1",GIT_CONFIG_GLOBAL=str(config),GIT_TERMINAL_PROMPT="0",GCM_INTERACTIVE="Never",GIT_ALLOW_PROTOCOL="https",GIT_NO_LAZY_FETCH="1",GIT_LFS_SKIP_SMUDGE="1")
             gh=root/"gnupg";gh.mkdir()
-            key=root/"keyring.gpg";key.write_bytes(base64.b64decode(KEY_B64,validate=True))
+            key=gh/"keyring.gpg";key.write_bytes(base64.b64decode(KEY_B64,validate=True))
             require(sha(key.read_bytes())=="70b1671d2cce13128ba6459cd957d20695dd0f246f57aad2b4d397c2b7e86fe8","wrong public key")
             gpg=shutil.which("gpg") or str(P(os.environ["ProgramFiles"])/"Git/usr/bin/gpg.exe")
             require(P(gpg).is_file(),"gpg not present")
-            ga=[gpg,"--no-options","--homedir",str(gh),"--batch","--no-auto-key-retrieve","--no-default-keyring","--keyring",str(key)]
-            col=cmd(ga+["--with-colons","--show-keys",str(key)])
+            ga=[gpg,"--no-options","--homedir","gnupg","--batch","--no-auto-key-retrieve","--no-default-keyring","--keyring","keyring.gpg"]
+            col=cmd(ga+["--with-colons","--show-keys","gnupg/keyring.gpg"],cwd=root)
             require(("fpr:::::::::"+FP+":").encode() in col and col.count(b"pub:")==1,"wrong keyring fingerprint")
             for name,meta in pins.items():
              r=root/(name+".git")
@@ -114,7 +114,7 @@ jobs:
               data,sep,sig=raw.partition(b"-----BEGIN PGP SIGNATURE-----")
               require(sep and data and sig,"no tag signature")
               d=root/(name+".data");s=root/(name+".sig");d.write_bytes(data);s.write_bytes(sep+sig)
-              status=cmd(ga+["--status-fd","1","--verify",str(s),str(d)])
+              status=cmd(ga+["--status-fd","1","--verify",s.name,d.name],cwd=root)
               require(b"[GNUPG:] VALIDSIG "+FP.encode()+b" " in status and b"[GNUPG:] GOODSIG" in status,"signature not verified")
               require(not any(b"[GNUPG:] "+x in status for x in [b"REVKEYSIG",b"EXPKEYSIG",b"EXPSIG",b"BADSIG",b"ERRSIG"]),"signature rejection")
               (report/(name+"-signature.txt")).write_bytes(status)
