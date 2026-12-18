@@ -82,6 +82,115 @@ jobs:
            instance=P(info["installationPath"])
            require(instance.is_absolute() and instance.is_dir(),"VS instance path unavailable")
            return generator,instance,info["installationVersion"]
+          # Bounded static PE audit; no execution, no full dependency or security certification.
+          import struct
+          def pe_audit(blob):
+           def require(ok,message):
+            if not ok: raise ValueError(message)
+           def unpack(fmt,off):
+            n=struct.calcsize(fmt);require(0<=off<=len(blob)-n,"PE read outside file")
+            return struct.unpack_from(fmt,blob,off)
+           def u16(o):return unpack("<H",o)[0]
+           def u32(o):return unpack("<I",o)[0]
+           def u64(o):return unpack("<Q",o)[0]
+           require(64<=len(blob)<=80_000_000 and blob[:2]==b"MZ","bad PE size/magic")
+           pe=u32(0x3c);require(64<=pe<=len(blob)-24 and blob[pe:pe+4]==b"PE\0\0","bad PE offset")
+           machine,nsec,stamp,_,_,optsize,characteristics=unpack("<HHIIIHH",pe+4)
+           opt=pe+24
+           require(machine==0x8664 and 1<=nsec<=96 and optsize>=240 and u16(opt)==0x20b and opt+optsize+nsec*40<=len(blob),"not bounded x64 PE32+")
+           require(characteristics&2 and not characteristics&0x2000,"not ordinary PE executable")
+           n=u32(opt+108);require(16<=n<=(optsize-112)//8,"bad data directory count")
+           directories=[unpack("<II",opt+112+i*8) for i in range(16)]
+           sections=[]
+           for i in range(nsec):
+            off=opt+optsize+i*40
+            name=blob[off:off+8].split(b"\0")[0].decode("ascii");vs,va,rawsize,raw=unpack("<IIII",off+8);flags=u32(off+36)
+            require(not rawsize or (0<raw<=len(blob)-rawsize),"section outside file")
+            sections.append((name,va,vs,raw,rawsize,flags))
+           def rva(addr,size):
+            choices=[raw+addr-va for _,va,vs,raw,rs,_ in sections if size>0 and va<=addr and addr-va+size<=rs]
+            require(len(choices)==1,"unmapped or ambiguous PE RVA")
+            return choices[0]
+           def cstring(addr,limit=256):
+            b=bytearray()
+            for i in range(limit):
+             x=blob[rva(addr+i,1)]
+             if x==0:return b.decode("ascii")
+             b.append(x)
+            raise ValueError("unterminated PE string")
+           imp,imp_size=directories[1];require(imp and 20<=imp_size<=20*256,"bad import table")
+           imports={}
+           for i in range(imp_size//20):
+            desc=unpack("<IIIII",rva(imp+i*20,20))
+            if not any(desc):break
+            oft,_,_,name,ft=desc
+            dll=cstring(name).lower()
+            require(dll and dll not in imports,"duplicate import DLL")
+            names=[]
+            for j in range(16384):
+             val=u64(rva((oft or ft)+8*j,8))
+             if not val:break
+             require(val>>63==0 and val<=0xffffffff,"ordinal or invalid import")
+             names.append(cstring(val+2))
+            else:raise ValueError("too many imported symbols")
+            imports[dll]=names
+           else:raise ValueError("missing import-table terminator")
+           chars=u16(opt+70)
+           cfg_rva,cfg_size=directories[10]
+           guard=0;guard_table=guard_count=0;security_cookie=0
+           if cfg_rva and cfg_size>=148:
+            base=rva(cfg_rva,148)
+            if u32(base)>=148:
+             security_cookie=u64(base+88);guard_table=u64(base+128);guard_count=u64(base+136);guard=u32(base+144)
+           cfg=bool(chars&0x4000 and guard&0x100 and guard&0x400 and guard_table and guard_count)
+           if cfg:
+            # IMAGE_GUARD_CF_FUNCTION_TABLE_SIZE_MASK encodes optional bytes following each RVA.
+            stride=4+((guard>>28)&15)
+            require(0<guard_count<=1_000_000,"CFG table count outside bound")
+            table=rva(guard_table-u64(opt+24),guard_count*stride)
+            previous=0
+            for i in range(guard_count):
+             target=u32(table+i*stride)
+             require(target>previous and any(va<=target<va+max(vs,rs) and flags&0x20000000 for _,va,vs,_,rs,flags in sections),"invalid CFG target table")
+             previous=target
+           return {"machine":hex(machine),"subsystem":u16(opt+68),"sha256":__import__("hashlib").sha256(blob).hexdigest(),
+                   "size":len(blob),"dll_characteristics":hex(chars),"guard_flags":hex(guard),"guard_function_count":guard_count,
+                   "security_cookie_present":bool(security_cookie),"aslr":bool(chars&0x40),"high_entropy_va":bool(chars&0x20),"nx":bool(chars&0x100),
+                   "cfg":cfg,
+                   "writable_executable":[name for name,_,_,_,_,flags in sections if flags&0x80000000 and flags&0x20000000],
+                   "certificate_directory":list(directories[4]),"delay_import_directory":list(directories[13]),"clr_directory":list(directories[14]),"imports":imports}
+          def candidate_gate(info):
+           if not (info["subsystem"]==3 and info["aslr"] and info["high_entropy_va"] and info["nx"] and info["cfg"] and info["security_cookie_present"] and
+                   not info["writable_executable"] and info["delay_import_directory"]==[0,0] and info["clr_directory"]==[0,0] and
+                   set(info["imports"])=={"kernel32.dll"}):
+            raise ValueError("candidate hardening or direct-import gate failed; no executable released")
+
+          def audit_build_tools(cache,cmake,vswhere,instance,env,report):
+           link=P(cache["CMAKE_LINKER"]);lib=P(cache["CMAKE_AR"])
+           require(link.is_file() and lib.is_file() and link.parent==lib.parent,"MSVC tool path unavailable")
+           require(instance in link.parents,"linker outside selected VS instance")
+           tools={"cmake":P(cmake),"vswhere":vswhere,"link":link,"lib":lib,"cl":link.parent/"cl.exe","dumpbin":link.parent/"dumpbin.exe"}
+           ps=shutil.which("powershell.exe")
+           require(ps,"PowerShell signature diagnostics unavailable")
+           evidence={}
+           for name,path in tools.items():
+            require(path.is_file() and 0<path.stat().st_size<=100_000_000,"unexpected tool file: "+name)
+            e=dict(env,OCR_AUDIT_TOOL=str(path))
+            script='[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $s=Get-AuthenticodeSignature -LiteralPath $env:OCR_AUDIT_TOOL; [pscustomobject]@{Status=[string]$s.Status; Subject=$s.SignerCertificate.Subject; Thumbprint=$s.SignerCertificate.Thumbprint; TimestampSubject=$s.TimeStamperCertificate.Subject} | ConvertTo-Json -Compress'
+            raw=cmd([ps,"-NoLogo","-NoProfile","-NonInteractive","-Command",script],env=e,timeout=60)
+            evidence[name]={"path":str(path),"sha256":sha(path.read_bytes()),"authenticode_report":json.loads(raw)}
+           (report/"toolchain-evidence.json").write_text(json.dumps(evidence,indent=2),encoding="utf-8")
+           return tools["dumpbin"]
+          def check_hardening_cache(values,langs,link=False):
+           for lang in langs:
+            flags=values["CMAKE_"+lang+"_FLAGS"].lower().split()
+            require("/guard:cf" in flags and "/gs" in flags and "/guard:cf-" not in flags and "/gs-" not in flags,"compiler hardening flags missing")
+           if link:
+            flags=values["CMAKE_EXE_LINKER_FLAGS"].lower().split()
+            require(all(f in flags for f in ["/guard:cf","/dynamicbase","/highentropyva","/nxcompat","/map"]),"linker hardening/map flags missing")
+          def copy_evidence(source,dest,limit):
+           require(source.is_file() and 0<source.stat().st_size<=limit,"missing or oversized evidence: "+source.name)
+           shutil.copyfile(source,dest)
           def main():
            root=P(os.environ["RUNNER_TEMP"])/"ocr-ci";root.mkdir()
            report=root/"report";report.mkdir()
@@ -113,7 +222,7 @@ jobs:
             vswhere=P(os.environ["ProgramFiles(x86)"])/"Microsoft Visual Studio/Installer/vswhere.exe"
             generator,instance,version=compiler_instance(cmake,vswhere,buildenv,report)
             log("VERIFIED TOOLCHAIN SELECTION "+generator+" "+version)
-            base=[cmake,"-G",generator,"-A","x64","-DCMAKE_GENERATOR_INSTANCE:PATH="+str(instance),"-DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF","-DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF","-DCMAKE_DISABLE_FIND_PACKAGE_PkgConfig=TRUE","-DCMAKE_POLICY_DEFAULT_CMP0091=NEW","-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded"]
+            base=[cmake,"-G",generator,"-A","x64","-DCMAKE_GENERATOR_INSTANCE:PATH="+str(instance),"-DCMAKE_C_FLAGS_INIT=/GS /guard:cf","-DCMAKE_CXX_FLAGS_INIT=/GS /guard:cf","-DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF","-DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF","-DCMAKE_DISABLE_FIND_PACKAGE_PkgConfig=TRUE","-DCMAKE_POLICY_DEFAULT_CMP0091=NEW","-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded"]
             src=root/"synthetic";src.mkdir();(src/"probe.c").write_text("#include <windows.h>\nint main(void){return GetCurrentProcessId()==0;}\n",encoding="ascii")
             (src/"CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.22)\nproject(OcrToolProbe LANGUAGES C)\nadd_executable(probe probe.c)\n",encoding="ascii")
             b=root/"synthetic-build"
@@ -176,7 +285,8 @@ jobs:
             tf={"DISABLE_TIFF":"ON","DISABLE_ARCHIVE":"ON","DISABLE_CURL":"ON","GRAPHICS_DISABLED":"ON","DISABLED_LEGACY_ENGINE":"ON","BUILD_TRAINING_TOOLS":"OFF","BUILD_TESTS":"OFF","OPENMP_BUILD":"OFF","USE_SYSTEM_ICU":"OFF","INSTALL_CONFIGS":"OFF","ENABLE_CCACHE":"OFF","ENABLE_NATIVE":"OFF","ENABLE_LTO":"OFF","BUILD_SHARED_LIBS":"OFF"}
             def flags(d):return ["-D"+k+"="+v for k,v in d.items()]
             step("leptonica-configure",base+["-S",root/"leptonica","-B",lb,"-DCMAKE_INSTALL_PREFIX="+str(prefix)]+flags(lf),buildenv,300)
-            cache_check(lb/"CMakeCache.txt",lf)
+            lc=cache_check(lb/"CMakeCache.txt",lf)
+            check_hardening_cache(lc,["C"])
             shutil.copyfile(lb/"CMakeCache.txt",report/"leptonica-cache.txt")
             # The generated header must not advertise disabled external image codecs.
             header=lb/"src/config_auto.h"
@@ -188,13 +298,28 @@ jobs:
             step("leptonica-stage",[cmake,"--install",lb,"--config","Release"],buildenv,180)
             configs=list(prefix.rglob("LeptonicaConfig.cmake"))
             require(len(configs)==1,"staged leptonica config missing/ambiguous")
-            step("tesseract-configure",base+["-S",root/"tesseract","-B",tb,"-DLeptonica_DIR="+str(configs[0].parent),"-DCMAKE_PREFIX_PATH="+str(prefix),"-DCMAKE_INSTALL_PREFIX="+str(root/"unused")]+flags(tf),buildenv,360)
-            cache_check(tb/"CMakeCache.txt",tf)
+            step("tesseract-configure",base+["-S",root/"tesseract","-B",tb,"-DLeptonica_DIR="+str(configs[0].parent),"-DCMAKE_PREFIX_PATH="+str(prefix),"-DCMAKE_INSTALL_PREFIX="+str(root/"unused"),"-DCMAKE_EXE_LINKER_FLAGS_INIT=/GUARD:CF /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /MAP"]+flags(tf),buildenv,360)
+            tc=cache_check(tb/"CMakeCache.txt",tf)
+            check_hardening_cache(tc,["C","CXX"],True)
             shutil.copyfile(tb/"CMakeCache.txt",report/"tesseract-cache.txt")
             step("tesseract-build",[cmake,"--build",tb,"--config","Release","--parallel","2"],buildenv,1500)
             exes=list(tb.rglob("tesseract.exe"))
             require(len(exes)==1,"candidate executable missing/ambiguous")
             exe=exes[0].read_bytes();require(0<len(exe)<=80_000_000 and exe[:2]==b"MZ","unexpected PE file")
+            # Extra evidence only; never execute the candidate.
+            info=pe_audit(exe)
+            (report/"PE-Audit.json").write_text(json.dumps(info,indent=2),encoding="utf-8")
+            log("PE DIRECT IMPORTS "+", ".join(sorted(info["imports"]))+"; DYNAMIC LOADING NOT CERTIFIED")
+            dumpbin=audit_build_tools(tc,cmake,vswhere,instance,buildenv,report)
+            step("pe-dumpbin",[dumpbin,"/headers","/loadconfig","/imports",exes[0]],buildenv,90)
+            maps=list(tb.rglob("tesseract.map"))
+            require(len(maps)==1,"one linker map required")
+            copy_evidence(maps[0],report/"tesseract-link.map",20_000_000)
+            for rootdir,project in [(lb,"leptonica.vcxproj"),(tb,"libtesseract.vcxproj"),(tb,"tesseract.vcxproj")]:
+             projects=list(rootdir.rglob(project));require(len(projects)==1,"ambiguous generated project "+project)
+             copy_evidence(projects[0],report/project,5_000_000)
+            candidate_gate(info)
+            log("STATIC PE HARDENING GATE PASS; FULL RUNTIME CLOSURE AND TRUST OPEN")
             (report/"tesseract-quarantine.bin").write_bytes(exe)
             (report/"quarantine-sha256.txt").write_text(sha(exe)+"  tesseract-quarantine.bin\n",encoding="ascii")
             log("RESULT: ISOLATED CANDIDATE BUILD PASS; ENGINE NOT STARTED; QUARANTINE ONLY; NO RELEASE")
@@ -210,4 +335,3 @@ jobs:
           path: ${{ runner.temp }}/ocr-ci/report
           if-no-files-found: warn
           retention-days: 7
-
