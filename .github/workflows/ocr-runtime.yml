@@ -292,8 +292,13 @@ jobs:
             ("hStdOutput",ctypes.c_void_p),("hStdError",ctypes.c_void_p)]
           class PROCESS_INFORMATION(ctypes.Structure):
            _fields_=[("hProcess",ctypes.c_void_p),("hThread",ctypes.c_void_p),("dwProcessId",ctypes.c_ulong),("dwThreadId",ctypes.c_ulong)]
+          class MODULEENTRY32W(ctypes.Structure):
+           _fields_=[
+            ("dwSize",ctypes.c_ulong),("th32ModuleID",ctypes.c_ulong),("th32ProcessID",ctypes.c_ulong),
+            ("GlblcntUsage",ctypes.c_ulong),("ProccntUsage",ctypes.c_ulong),("modBaseAddr",ctypes.c_void_p),
+            ("modBaseSize",ctypes.c_ulong),("hModule",ctypes.c_void_p),("szModule",ctypes.c_wchar*256),
+            ("szExePath",ctypes.c_wchar*260)]
           kernel=ctypes.WinDLL("kernel32.dll",use_last_error=True)
-          psapi=ctypes.WinDLL("psapi.dll",use_last_error=True)
           CreateProcessW=kernel.CreateProcessW
           CreateProcessW.argtypes=[ctypes.c_wchar_p,ctypes.c_wchar_p,ctypes.c_void_p,ctypes.c_void_p,ctypes.c_int,ctypes.c_ulong,ctypes.c_void_p,ctypes.c_wchar_p,ctypes.POINTER(STARTUPINFOW),ctypes.POINTER(PROCESS_INFORMATION)]
           CreateProcessW.restype=ctypes.c_int
@@ -301,11 +306,12 @@ jobs:
           WaitForSingleObject=kernel.WaitForSingleObject;WaitForSingleObject.argtypes=[ctypes.c_void_p,ctypes.c_ulong];WaitForSingleObject.restype=ctypes.c_ulong
           GetExitCodeProcess=kernel.GetExitCodeProcess;GetExitCodeProcess.argtypes=[ctypes.c_void_p,ctypes.POINTER(ctypes.c_ulong)];GetExitCodeProcess.restype=ctypes.c_int
           CloseHandle=kernel.CloseHandle
-          EnumModules=psapi.EnumProcessModulesEx
-          EnumModules.argtypes=[ctypes.c_void_p,ctypes.POINTER(ctypes.c_void_p),ctypes.c_ulong,ctypes.POINTER(ctypes.c_ulong),ctypes.c_ulong]
-          EnumModules.restype=ctypes.c_int
-          ModuleName=psapi.GetModuleFileNameExW
-          ModuleName.argtypes=[ctypes.c_void_p,ctypes.c_void_p,ctypes.c_wchar_p,ctypes.c_ulong];ModuleName.restype=ctypes.c_ulong
+          CreateToolhelp32Snapshot=kernel.CreateToolhelp32Snapshot
+          CreateToolhelp32Snapshot.argtypes=[ctypes.c_ulong,ctypes.c_ulong];CreateToolhelp32Snapshot.restype=ctypes.c_void_p
+          Module32FirstW=kernel.Module32FirstW
+          Module32FirstW.argtypes=[ctypes.c_void_p,ctypes.POINTER(MODULEENTRY32W)];Module32FirstW.restype=ctypes.c_int
+          Module32NextW=kernel.Module32NextW
+          Module32NextW.argtypes=[ctypes.c_void_p,ctypes.POINTER(MODULEENTRY32W)];Module32NextW.restype=ctypes.c_int
           env=os.environ.copy()
           for k in list(env):
            if k.upper() not in ("SYSTEMROOT","SYSTEMDRIVE","WINDIR","TEMP","TMP","PATHEXT","COMSPEC"):
@@ -319,44 +325,27 @@ jobs:
           CREATE_SUSPENDED=0x00000004;CREATE_NO_WINDOW=0x08000000;CREATE_UNICODE_ENVIRONMENT=0x00000400
           require(CreateProcessW(str(engine),command_buffer,None,None,False,CREATE_SUSPENDED|CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT,env_buffer,str(work),ctypes.byref(si),ctypes.byref(pi))!=0,"CreateProcessW candidate failed")
           modules={}
-          def snapshot_initial_modules():
-           hmods=(ctypes.c_void_p*4096)();needed=ctypes.c_ulong()
-           if EnumModules(pi.hProcess,hmods,ctypes.sizeof(hmods),ctypes.byref(needed),3):
-            count=needed.value//ctypes.sizeof(ctypes.c_void_p)
-            for i in range(min(count,4096)):
-             base=hmods[i]
-             if not base:continue
-             buf=ctypes.create_unicode_buffer(32768)
-             n=ModuleName(pi.hProcess,base,buf,32768)
-             if not n:continue
-             path=P(buf.value);key=str(path).lower()
+          def snapshot_modules():
+           snap=CreateToolhelp32Snapshot(0x00000008|0x00000010,pi.dwProcessId)
+           if not snap or snap==ctypes.c_void_p(-1).value:return
+           entry=MODULEENTRY32W();entry.dwSize=ctypes.sizeof(entry)
+           if Module32FirstW(snap,ctypes.byref(entry)):
+            while True:
+             path=P(entry.szExePath);key=str(path).lower()
              if key not in modules:
               try:
                data=path.read_bytes()
                modules[key]={ "name":path.name,"path":str(path),"size":len(data),"sha256":hashlib.sha256(data).hexdigest() }
               except Exception:
                modules[key]={ "name":path.name,"path":str(path),"size":None,"sha256":None }
-          snapshot_initial_modules()
+             if not Module32NextW(snap,ctypes.byref(entry)):break
+           CloseHandle(snap)
+          snapshot_modules()
           require(ResumeThread(pi.hThread)==1,"candidate resume failed")
           deadline=time.time()+15
           wait=WAIT_TIMEOUT=0xFFFFFFFF
           while True:
-           hmods=(ctypes.c_void_p*4096)();needed=ctypes.c_ulong()
-           if EnumModules(pi.hProcess,hmods,ctypes.sizeof(hmods),ctypes.byref(needed),3):
-            count=needed.value//ctypes.sizeof(ctypes.c_void_p)
-            for i in range(min(count,4096)):
-             base=hmods[i]
-             if not base:continue
-             buf=ctypes.create_unicode_buffer(32768)
-             n=ModuleName(pi.hProcess,base,buf,32768)
-             if not n:continue
-             path=P(buf.value);key=str(path).lower()
-             if key not in modules:
-              try:
-               data=path.read_bytes()
-               modules[key]={ "name":path.name,"path":str(path),"size":len(data),"sha256":hashlib.sha256(data).hexdigest() }
-              except Exception:
-               modules[key]={ "name":path.name,"path":str(path),"size":None,"sha256":None }
+           snapshot_modules()
            wait=WaitForSingleObject(pi.hProcess,20)
            if wait==0 or time.time()>=deadline:break
           code=ctypes.c_ulong(0xFFFFFFFF)
