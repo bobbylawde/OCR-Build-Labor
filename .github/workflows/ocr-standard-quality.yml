@@ -16,7 +16,7 @@ jobs:
     permissions:
       actions: read
     steps:
-      - name: Fetch and verify pinned latest quarantined build artifact
+      - name: Fetch and verify pinned latest quarantined GUI artifact
         shell: python
         env:
           LAB_ARTIFACT_READ_TOKEN: ${{ github.token }}
@@ -29,14 +29,14 @@ jobs:
           class NoRedirect(urllib.request.HTTPRedirectHandler):
            def redirect_request(self,*a,**kw):return None
           opener=urllib.request.build_opener(NoRedirect())
-          api="https://api.github.com/repos/bobbylawde/OCR-Build-Labor/actions/artifacts/17307857774/zip"
+          api="https://api.github.com/repos/bobbylawde/OCR-Build-Labor/actions/artifacts/17308006148/zip"
           token=os.environ.pop("LAB_ARTIFACT_READ_TOKEN")
           request=urllib.request.Request(api,headers={"Authorization":"Bearer "+token,"Accept":"application/vnd.github+json","X-GitHub-Api-Version":"2022-11-28","User-Agent":"OCR-lab-artifact-staging"})
           archive=None;target=""
           try:
            with opener.open(request,timeout=30) as r:
             require(r.status==200 and urllib.parse.urlparse(r.geturl()).hostname=="api.github.com" and r.headers.get("Content-Type","").split(";")[0]=="application/zip","artifact API response")
-            archive=r.read(3039378)
+            archive=r.read(3039969)
           except urllib.error.HTTPError as ex:
            require(ex.code==302,"pinned artifact API redirect unavailable")
            target=ex.headers.get("Location","")
@@ -48,16 +48,16 @@ jobs:
            try:
             with opener.open(urllib.request.Request(target,headers={"Accept-Encoding":"identity","User-Agent":"OCR-lab-artifact-staging"}),timeout=30) as r:
              require(r.status==200,"artifact storage status")
-             archive=r.read(3039378)
+             archive=r.read(3039969)
            except Exception:
             raise RuntimeError("artifact storage download failed") from None
-          require(len(archive)==3039377 and sha(archive)=="3e7548cbea82cc8b66eef861aae1486856728b348353453245989ec5e3be6eaf","artifact ZIP pin mismatch")
+          require(len(archive)==3039968 and sha(archive)=="8c38e936c6101268fa73a9c638853758f0726e7f7856c7f499c1eacae0858902","artifact ZIP pin mismatch")
           out=P(os.environ["RUNNER_TEMP"])/"quarantine-stage";out.mkdir()
           with zipfile.ZipFile(io.BytesIO(archive)) as z:
-           require(len(z.infolist())==33 and len(set(z.namelist()))==33 and z.testzip() is None,"artifact ZIP inventory/CRC")
+           require(len(z.infolist())==35 and len(set(z.namelist()))==35 and z.testzip() is None,"artifact ZIP inventory/CRC")
            info=z.getinfo("tesseract-quarantine.bin");require(info.file_size==4513280,"candidate archive size")
            engine=z.read(info)
-          require(sha(engine)=="c80fb1a0dfff9c0a456d5ac944a7d4b8e26749fdc8300df7172bdfc1b156c09e","candidate byte pin")
+          require(sha(engine)=="c9d228d6dadfe31acbd75b153d2a4bf967c6648ef297686c4efe3eb74959307d","candidate byte pin")
           url="https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/65727574dfcd264acbb0c3e07860e4e9e9b22185/deu.traineddata"
           with opener.open(urllib.request.Request(url,headers={"Accept-Encoding":"identity","User-Agent":"OCR-lab-model-staging"}),timeout=30) as r:
            require(r.status==200 and r.geturl()==url,"model origin")
@@ -259,7 +259,7 @@ jobs:
             import base64,zlib,unicodedata
             staged=P(os.environ["RUNNER_TEMP"])/"ocr-quarantine-input"
             candidate=staged/"candidate.bin";model=staged/"model.bin"
-            engine_hash="c80fb1a0dfff9c0a456d5ac944a7d4b8e26749fdc8300df7172bdfc1b156c09e"
+            engine_hash="c9d228d6dadfe31acbd75b153d2a4bf967c6648ef297686c4efe3eb74959307d"
             model_hash="19d219bbb6672c869d20a9636c6816a81eb9a71796cb93ebe0cb1530e2cdb22d"
             require(candidate.is_file() and candidate.stat().st_size==4513280 and hashlib.sha256(candidate.read_bytes()).hexdigest()==engine_hash,"runtime candidate hash mismatch")
             require(model.is_file() and model.stat().st_size==1525436 and hashlib.sha256(model.read_bytes()).hexdigest()==model_hash,"runtime model hash mismatch")
