@@ -273,6 +273,95 @@ jobs:
             log("RESULT: FAIL CLOSED; "+str(e));traceback.print_exc();raise
           if __name__=="__main__":
            main()
+      - name: Check Windows online-mode certificate revocation for traced DLLs
+        shell: pwsh
+        run: |
+           $ErrorActionPreference = 'Stop'
+           $report = Join-Path $env:RUNNER_TEMP 'ocr-isolation/report'
+           $source = Join-Path $report 'dynamic-dll-evidence.json'
+           $evidencePath = Join-Path $report 'dll-revocation-evidence.json'
+           $expected = @{
+             'apphelp.dll' = '00f29f8fc733ef5c7cbbbeb8c87b1683b2495b47b70c063f764409ddee498ccc'
+             'kernel.appcore.dll' = '2dc22b4427bd7d73ebbe8f065c6be888c2b4c8557bb4e28f557232058803c6bf'
+             'kernel32.dll' = '819be4f3062c3f2c364fc846bd27fe92f8b3b5c4a75b371355a1858b908bc1d7'
+             'kernelbase.dll' = 'c283e28401cf4b62221edac8627c61af6d54ed45d1f45146b61cc31c293544b1'
+             'msvcrt.dll' = 'da67ee9117a096bff3d87e29e8fcbf1f4bbad5ecfdec0b45a0876d2b8ed8aa46'
+             'ntdll.dll' = 'b04dd7df9bfa4a346c1741f9eef69cfbfd16db797f39c60b3fba9d6d4db22c96'
+           }
+           $evidence = [ordered]@{
+             checked_at_utc = [DateTime]::UtcNow.ToString('o')
+             policy = 'X509ChainPolicy.RevocationMode=Online; RevocationFlag=ExcludeRoot; VerificationFlags=NoFlag'
+             cache_only = $false
+             note = 'Windows chain engine online mode; it may reuse an unexpired local CRL/OCSP response. This does not attest a network fetch.'
+             status = 'IN_PROGRESS'
+             modules = @()
+           }
+           $writeEvidence = {
+             [IO.File]::WriteAllText(
+               $evidencePath,
+               (ConvertTo-Json -InputObject $evidence -Depth 8),
+               [Text.UTF8Encoding]::new($false))
+           }
+           try {
+             if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw 'DLL trace evidence missing' }
+             $trace = Get-Content -LiteralPath $source -Raw | ConvertFrom-Json
+             if ($trace.exit_code -ne 0 -or $trace.denied_module_test_pass -ne $true) { throw 'protected OCR/denial gates not passed' }
+             if ($trace.candidate_sha256 -ne 'c9d228d6dadfe31acbd75b153d2a4bf967c6648ef297686c4efe3eb74959307d') { throw 'unexpected candidate bytes' }
+             if ($trace.module_count -ne $expected.Count -or $trace.modules.Count -ne $expected.Count) { throw 'unexpected DLL inventory size' }
+             foreach ($module in $trace.modules) {
+               $name = ([IO.Path]::GetFileName([string]$module.path)).ToLowerInvariant()
+               if (-not $expected.ContainsKey($name)) { throw "unapproved DLL in trace: $name" }
+               if ($module.name.ToLowerInvariant() -ne $name -or $module.cached_signature -ne $true) { throw "trace metadata mismatch: $name" }
+               $path = Join-Path $env:SystemRoot "System32\$name"
+               if ([IO.Path]::GetFullPath([string]$module.path) -ine [IO.Path]::GetFullPath($path)) { throw "DLL is not the expected System32 file: $name" }
+               $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+               if ($hash -ne $expected[$name] -or $hash -ne $module.sha256) { throw "DLL bytes differ from protected trace: $name" }
+               $signature = Get-AuthenticodeSignature -LiteralPath $path
+               if ($signature.Status -ne [Management.Automation.SignatureStatus]::Valid -or $null -eq $signature.SignerCertificate) {
+                 throw "Authenticode/catalog signature is not valid for $name: $($signature.Status) $($signature.StatusMessage)"
+               }
+               $chain = [Security.Cryptography.X509Certificates.X509Chain]::new()
+               try {
+                 $chain.ChainPolicy.RevocationMode = [Security.Cryptography.X509Certificates.X509RevocationMode]::Online
+                 $chain.ChainPolicy.RevocationFlag = [Security.Cryptography.X509Certificates.X509RevocationFlag]::ExcludeRoot
+                 $chain.ChainPolicy.VerificationFlags = [Security.Cryptography.X509Certificates.X509VerificationFlags]::NoFlag
+                 $chain.ChainPolicy.UrlRetrievalTimeout = [TimeSpan]::FromSeconds(30)
+                 $chainOk = $chain.Build($signature.SignerCertificate)
+                 $chainStatuses = @($chain.ChainStatus | ForEach-Object { $_.Status.ToString() })
+                 $item = [ordered]@{
+                   name = $name
+                   path = $path
+                   sha256 = $hash
+                   signature_status = $signature.Status.ToString()
+                   signer_thumbprint = $signature.SignerCertificate.Thumbprint
+                   chain_build_pass = $chainOk
+                   chain_status = $chainStatuses
+                   chain_elements = @($chain.ChainElements | ForEach-Object {
+                     [ordered]@{
+                       subject = $_.Certificate.Subject
+                       thumbprint = $_.Certificate.Thumbprint
+                       status = @($_.ChainElementStatus | ForEach-Object { $_.Status.ToString() })
+                     }
+                   })
+                 }
+                 $evidence.modules += $item
+                 & $writeEvidence
+                 if (-not $chainOk -or $chainStatuses.Count -ne 0) {
+                   throw "online-mode certificate chain/revocation failed for $name: $($chainStatuses -join ',')"
+                 }
+               } finally {
+                 $chain.Dispose()
+               }
+             }
+             $evidence.status = 'ONLINE_MODE_CHAIN_AND_REVOCATION_PASS'
+             & $writeEvidence
+             Write-Output 'DLL_ONLINE_MODE_REVOCATION_PASS'
+           } catch {
+             $evidence.status = 'FAIL_CLOSED'
+             $evidence.error = $_.Exception.Message
+             & $writeEvidence
+             throw
+           }
       - name: Save synthetic runtime evidence only
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -287,5 +376,13 @@ jobs:
         with:
           name: OCR-DLL-Abhaengigkeitsbelege
           path: ${{ runner.temp }}/ocr-isolation/report/dynamic-dll-evidence.json
+          retention-days: 7
+          if-no-files-found: warn
+      - name: Save certificate revocation evidence only
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: OCR-DLL-Widerrufspruefung
+          path: ${{ runner.temp }}/ocr-isolation/report/dll-revocation-evidence.json
           retention-days: 7
           if-no-files-found: warn
