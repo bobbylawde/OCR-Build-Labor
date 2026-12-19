@@ -318,7 +318,7 @@ jobs:
                if ($hash -ne $expected[$name] -or $hash -ne $module.sha256) { throw "DLL bytes differ from protected trace: $name" }
                $signature = Get-AuthenticodeSignature -LiteralPath $path
                if ($signature.Status -ne [Management.Automation.SignatureStatus]::Valid -or $null -eq $signature.SignerCertificate) {
-                 throw "Authenticode/catalog signature is not valid for $name: $($signature.Status) $($signature.StatusMessage)"
+                 throw "Authenticode/catalog signature is not valid for ${name}: $($signature.Status) $($signature.StatusMessage)"
                }
                $chain = [Security.Cryptography.X509Certificates.X509Chain]::new()
                try {
@@ -347,7 +347,7 @@ jobs:
                  $evidence.modules += $item
                  & $writeEvidence
                  if (-not $chainOk -or $chainStatuses.Count -ne 0) {
-                   throw "online-mode certificate chain/revocation failed for $name: $($chainStatuses -join ',')"
+                   throw "online-mode certificate chain/revocation failed for ${name}: $($chainStatuses -join ',')"
                  }
                } finally {
                  $chain.Dispose()
