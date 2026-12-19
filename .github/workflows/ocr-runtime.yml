@@ -257,3 +257,111 @@ jobs:
           path: ${{ runner.temp }}/ocr-isolation/report
           retention-days: 7
           if-no-files-found: warn
+      - name: Inventory dynamically loaded DLL dependencies
+        shell: python
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          import ctypes, hashlib, json, os, pathlib, time
+          P=pathlib.Path
+          def require(v,m):
+           if not v:raise RuntimeError(m)
+          staged=P(os.environ["RUNNER_TEMP"])/"ocr-quarantine-input"
+          candidate=staged/"candidate.bin";model=staged/"model.bin"
+          require(candidate.is_file() and candidate.stat().st_size==4513280,"candidate missing")
+          require(hashlib.sha256(candidate.read_bytes()).hexdigest()=="c9d228d6dadfe31acbd75b153d2a4bf967c6648ef297686c4efe3eb74959307d","candidate changed")
+          require(model.is_file() and model.stat().st_size==1525436,"model missing")
+          require(hashlib.sha256(model.read_bytes()).hexdigest()=="19d219bbb6672c869d20a9636c6816a81eb9a71796cb93ebe0cb1530e2cdb22d","model changed")
+          root=P(os.environ["RUNNER_TEMP"])/"dynamic-dll-lab";root.mkdir(exist_ok=True)
+          work=root/"work";work.mkdir(exist_ok=True);tess=work/"tessdata";tess.mkdir(exist_ok=True);out=root/"out";out.mkdir(exist_ok=True)
+          engine=work/"ocr.exe";lang=tess/"deu.traineddata"
+          engine.write_bytes(candidate.read_bytes());lang.write_bytes(model.read_bytes())
+          image=root/"synthetic.pgm"
+          image.write_bytes(b"P5\n100 100\n255\n"+bytes([0 if (x//10+y//10)%2==0 else 255 for y in range(100) for x in range(100)]))
+          input_hash=hashlib.sha256(image.read_bytes()).hexdigest()
+          command=" ".join('"'+str(x)+'"' if " " in str(x) else str(x) for x in (engine,image,out/"result.txt","--tessdata-dir",tess,"-l","deu","--oem","1","--psm","6","--dpi","300"))
+
+          class STARTUPINFOW(ctypes.Structure):
+           _fields_=[
+            ("cb",ctypes.c_ulong),("lpReserved",ctypes.c_wchar_p),("lpDesktop",ctypes.c_wchar_p),
+            ("lpTitle",ctypes.c_wchar_p),("dwX",ctypes.c_ulong),("dwY",ctypes.c_ulong),
+            ("dwXSize",ctypes.c_ulong),("dwYSize",ctypes.c_ulong),("dwXCountChars",ctypes.c_ulong),
+            ("dwYCountChars",ctypes.c_ulong),("dwFillAttribute",ctypes.c_ulong),
+            ("dwFlags",ctypes.c_ulong),("wShowWindow",ctypes.c_ushort),("cbReserved2",ctypes.c_ushort),
+            ("lpReserved2",ctypes.POINTER(ctypes.c_ubyte)),("hStdInput",ctypes.c_void_p),
+            ("hStdOutput",ctypes.c_void_p),("hStdError",ctypes.c_void_p)]
+          class PROCESS_INFORMATION(ctypes.Structure):
+           _fields_=[("hProcess",ctypes.c_void_p),("hThread",ctypes.c_void_p),("dwProcessId",ctypes.c_ulong),("dwThreadId",ctypes.c_ulong)]
+          kernel=ctypes.WinDLL("kernel32.dll",use_last_error=True)
+          psapi=ctypes.WinDLL("psapi.dll",use_last_error=True)
+          CreateProcessW=kernel.CreateProcessW
+          CreateProcessW.argtypes=[ctypes.c_wchar_p,ctypes.c_wchar_p,ctypes.c_void_p,ctypes.c_void_p,ctypes.c_int,ctypes.c_ulong,ctypes.c_void_p,ctypes.c_wchar_p,ctypes.POINTER(STARTUPINFOW),ctypes.POINTER(PROCESS_INFORMATION)]
+          CreateProcessW.restype=ctypes.c_int
+          ResumeThread=kernel.ResumeThread;ResumeThread.argtypes=[ctypes.c_void_p];ResumeThread.restype=ctypes.c_ulong
+          WaitForSingleObject=kernel.WaitForSingleObject;WaitForSingleObject.argtypes=[ctypes.c_void_p,ctypes.c_ulong];WaitForSingleObject.restype=ctypes.c_ulong
+          GetExitCodeProcess=kernel.GetExitCodeProcess;GetExitCodeProcess.argtypes=[ctypes.c_void_p,ctypes.POINTER(ctypes.c_ulong)];GetExitCodeProcess.restype=ctypes.c_int
+          CloseHandle=kernel.CloseHandle
+          EnumModules=psapi.EnumProcessModulesEx
+          EnumModules.argtypes=[ctypes.c_void_p,ctypes.POINTER(ctypes.c_void_p),ctypes.c_ulong,ctypes.POINTER(ctypes.c_ulong),ctypes.c_ulong]
+          EnumModules.restype=ctypes.c_int
+          ModuleName=psapi.GetModuleFileNameExW
+          ModuleName.argtypes=[ctypes.c_void_p,ctypes.c_void_p,ctypes.c_wchar_p,ctypes.c_ulong];ModuleName.restype=ctypes.c_ulong
+          env=os.environ.copy()
+          for k in list(env):
+           if k.upper() not in ("SYSTEMROOT","SYSTEMDRIVE","WINDIR","TEMP","TMP","PATHEXT","COMSPEC"):
+            env.pop(k,None)
+          env["TEMP"]=str(root);env["TMP"]=str(root)
+          env_block="\0".join(k+"="+v for k,v in sorted(env.items()))+"\0\0"
+          env_buffer=ctypes.create_unicode_buffer(env_block)
+          command_buffer=ctypes.create_unicode_buffer(command)
+          si=STARTUPINFOW();si.cb=ctypes.sizeof(si)
+          pi=PROCESS_INFORMATION()
+          CREATE_SUSPENDED=0x00000004;CREATE_NO_WINDOW=0x08000000;CREATE_UNICODE_ENVIRONMENT=0x00000400
+          require(CreateProcessW(str(engine),command_buffer,None,None,False,CREATE_SUSPENDED|CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT,env_buffer,str(work),ctypes.byref(si),ctypes.byref(pi))!=0,"CreateProcessW candidate failed")
+          require(ResumeThread(pi.hThread)==1,"candidate resume failed")
+          modules={}
+          deadline=time.time()+15
+          wait=WAIT_TIMEOUT=0xFFFFFFFF
+          while True:
+           hmods=(ctypes.c_void_p*4096)();needed=ctypes.c_ulong()
+           if EnumModules(pi.hProcess,hmods,ctypes.sizeof(hmods),ctypes.byref(needed),3):
+            count=needed.value//ctypes.sizeof(ctypes.c_void_p)
+            for i in range(min(count,4096)):
+             base=hmods[i]
+             if not base:continue
+             buf=ctypes.create_unicode_buffer(32768)
+             n=ModuleName(pi.hProcess,base,buf,32768)
+             if not n:continue
+             path=P(buf.value);key=str(path).lower()
+             if key not in modules:
+              try:
+               data=path.read_bytes()
+               modules[key]={ "name":path.name,"path":str(path),"size":len(data),"sha256":hashlib.sha256(data).hexdigest() }
+              except Exception:
+               modules[key]={ "name":path.name,"path":str(path),"size":None,"sha256":None }
+           wait=WaitForSingleObject(pi.hProcess,20)
+           if wait==0 or time.time()>=deadline:break
+          code=ctypes.c_ulong(0xFFFFFFFF)
+          require(GetExitCodeProcess(pi.hProcess,ctypes.byref(code))!=0,"candidate exit code unavailable")
+          if wait==WAIT_TIMEOUT and code.value==0xFFFFFFFF:
+           kernel.TerminateProcess(pi.hProcess,98)
+          require(code.value==0,"candidate exit nonzero code="+str(code.value))
+          require(modules,"no dynamic module inventory")
+          CloseHandle(pi.hThread);CloseHandle(pi.hProcess)
+          report=P(os.environ["RUNNER_TEMP"])/"ocr-isolation/report"
+          report.mkdir(parents=True,exist_ok=True)
+          inventory=sorted(modules.values(),key=lambda x:x["name"].lower())
+          names={x["name"].lower() for x in inventory}
+          require("ntdll.dll" in names and "kernel32.dll" in names,"core Windows modules missing")
+          require(any(x["sha256"] for x in inventory),"module hashes missing")
+          evidence={
+           "candidate_sha256":"c9d228d6dadfe31acbd75b153d2a4bf967c6648ef297686c4efe3eb74959307d",
+           "model_sha256":"19d219bbb6672c869d20a9636c6816a81eb9a71796cb93ebe0cb1530e2cdb22d",
+           "input_sha256":input_hash,
+           "exit_code":code.value,
+           "module_count":len(inventory),
+           "modules":inventory,
+           "scope":"synthetic input; process suspended briefly for module polling; no production release"
+          }
+          (report/"dynamic-dll-evidence.json").write_text(json.dumps(evidence,ensure_ascii=True,indent=2),encoding="ascii")
+          print("DYNAMIC_DLL_INVENTORY_PASS",len(inventory),"modules")
