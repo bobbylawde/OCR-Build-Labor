@@ -318,8 +318,26 @@ jobs:
           pi=PROCESS_INFORMATION()
           CREATE_SUSPENDED=0x00000004;CREATE_NO_WINDOW=0x08000000;CREATE_UNICODE_ENVIRONMENT=0x00000400
           require(CreateProcessW(str(engine),command_buffer,None,None,False,CREATE_SUSPENDED|CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT,env_buffer,str(work),ctypes.byref(si),ctypes.byref(pi))!=0,"CreateProcessW candidate failed")
-          require(ResumeThread(pi.hThread)==1,"candidate resume failed")
           modules={}
+          def snapshot_initial_modules():
+           hmods=(ctypes.c_void_p*4096)();needed=ctypes.c_ulong()
+           if EnumModules(pi.hProcess,hmods,ctypes.sizeof(hmods),ctypes.byref(needed),3):
+            count=needed.value//ctypes.sizeof(ctypes.c_void_p)
+            for i in range(min(count,4096)):
+             base=hmods[i]
+             if not base:continue
+             buf=ctypes.create_unicode_buffer(32768)
+             n=ModuleName(pi.hProcess,base,buf,32768)
+             if not n:continue
+             path=P(buf.value);key=str(path).lower()
+             if key not in modules:
+              try:
+               data=path.read_bytes()
+               modules[key]={ "name":path.name,"path":str(path),"size":len(data),"sha256":hashlib.sha256(data).hexdigest() }
+              except Exception:
+               modules[key]={ "name":path.name,"path":str(path),"size":None,"sha256":None }
+          snapshot_initial_modules()
+          require(ResumeThread(pi.hThread)==1,"candidate resume failed")
           deadline=time.time()+15
           wait=WAIT_TIMEOUT=0xFFFFFFFF
           while True:
