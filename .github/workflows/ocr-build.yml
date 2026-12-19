@@ -19,7 +19,7 @@ jobs:
           BUILD_CANDIDATE: ${{ inputs.build_candidate }}
         run: |
           # Standalone public OCR build laboratory. No project data; no installation/deployment.
-          import os, sys, re, json, shutil, pathlib, hashlib, subprocess as sp, base64, io, traceback
+          import os, sys, re, json, shutil, pathlib, hashlib, subprocess as sp, base64, io, traceback, difflib
           P=pathlib.Path
           pins={
            "tesseract":{"url":"https://github.com/tesseract-ocr/tesseract.git","spec":"refs/tags/5.5.5:refs/tags/5.5.5","ref":"refs/tags/5.5.5","tag":"9a4ea5129422277b3bf316e2c29bd57544981aae","commit":"4292f6890aa86ef64eba32090358f40f69dd6d28","tree":"c4c3233d43cc111a628fd636ffbd68c4af088b1a","files":772,"manifest":"8bb61177bf45897216b69d5b8414352f65ba162c576328249ae76780216ae63e","links":{"test":"232ff181c66516116ec0e84c4963f70de15050fd","unittest/third_party/googletest":"7d76a231b0e29caf86e68d1df858308cd53b2a66"}},
@@ -160,10 +160,43 @@ jobs:
                    "writable_executable":[name for name,_,_,_,_,flags in sections if flags&0x80000000 and flags&0x20000000],
                    "certificate_directory":list(directories[4]),"delay_import_directory":list(directories[13]),"clr_directory":list(directories[14]),"imports":imports}
           def candidate_gate(info):
+           imported={name for names in info["imports"].values() for name in names}
+           process_creation=[name for name in imported if re.match(r"^(CreateProcess|WinExec|ShellExecute)",name,re.I)]
            if not (info["subsystem"]==3 and info["aslr"] and info["high_entropy_va"] and info["nx"] and info["cfg"] and info["security_cookie_present"] and
                    not info["writable_executable"] and info["delay_import_directory"]==[0,0] and info["clr_directory"]==[0,0] and
-                   set(info["imports"])=={"kernel32.dll"}):
+                   set(info["imports"])=={"kernel32.dll"} and not process_creation):
             raise ValueError("candidate hardening or direct-import gate failed; no executable released")
+           return sorted(process_creation)
+
+          def disable_leptonica_debug_process_api(source,report,manifest_lines):
+           path=source/"src"/"utils2.c"
+           expected=[line.split("\t")[3] for line in manifest_lines.splitlines() if line.startswith("src/utils2.c\t")]
+           require(len(expected)==1,"pinned Leptonica utils2.c missing/ambiguous in source manifest")
+           before=path.read_bytes()
+           require(sha(before)==expected[0],"Leptonica utils2.c differs from pinned manifest")
+           text=before.decode("utf-8",errors="strict")
+           pattern=re.compile(r"(?m)^l_int32\ncallSystemDebug\(const char \*cmd\)\n\{.*?^\}\n",re.S)
+           matches=list(pattern.finditer(text))
+           require(len(matches)==1,"callSystemDebug function missing/ambiguous")
+           old=matches[0].group(0)
+           require("system(cmd)" in old and "LeptDebugOK" in old,"unexpected callSystemDebug implementation")
+           replacement=("l_int32\ncallSystemDebug(const char *cmd)\n{\n"
+                        "    (void)cmd;\n"
+                        "    L_INFO(\"'system' calls are disabled in this isolated OCR candidate\\n\", __func__);\n"
+                        "    return 1;\n"
+                        "}\n")
+           patched=text[:matches[0].start()]+replacement+text[matches[0].end():]
+           require("system(cmd)" not in replacement and "CreateProcess" not in replacement,"process API remains in replacement")
+           path.write_text(patched,encoding="utf-8",newline="")
+           after=path.read_bytes()
+           require(sha(after)!=sha(before),"Leptonica debug patch had no effect")
+           diff="".join(difflib.unified_diff(text.splitlines(True),patched.splitlines(True),
+                                             fromfile="pinned/src/utils2.c",tofile="patched/src/utils2.c"))
+           (report/"leptonica-debug-process-disable.patch").write_text(diff,encoding="utf-8",newline="")
+           evidence={"source":"src/utils2.c","pinned_sha256":sha(before),"patched_sha256":sha(after),
+                     "change":"callSystemDebug always returns failure; no system() invocation"}
+           (report/"leptonica-debug-process-disable.json").write_text(json.dumps(evidence,indent=2),encoding="utf-8")
+           return evidence
 
           def audit_build_tools(cache,cmake,vswhere,instance,env,report):
            link=P(cache["CMAKE_LINKER"]);lib=P(cache["CMAKE_AR"])
@@ -270,6 +303,7 @@ jobs:
               dest=root/name;dest.mkdir()
               digest,lines=tree_manifest(r,meta,git_env,dest)
               require(digest==meta["manifest"],"SHA256 source manifest mismatch")
+              if name=="leptonica":leptonica_manifest_lines=lines
               (report/(name+"-source-sha256.txt")).write_text(lines,encoding="ascii",newline="\n")
               log(f"{name} {meta['files']} regular files exact SHA256 tree manifest {digest}; NO SUBMODULES")
             require(b"if (nbytes > MaxArraySize)" in (root/"leptonica/src/bytearray.c").read_bytes(),"expected fixed source absent")
@@ -284,6 +318,8 @@ jobs:
             lf={**{f"ENABLE_{x}":"OFF" for x in ["ZLIB","PNG","GIF","JPEG","TIFF","WEBP","OPENJPEG"]},"SW_BUILD":"OFF","BUILD_PROG":"OFF","STRICT_CONF":"ON","BUILD_SHARED_LIBS":"OFF"}
             tf={"DISABLE_TIFF":"ON","DISABLE_ARCHIVE":"ON","DISABLE_CURL":"ON","GRAPHICS_DISABLED":"ON","DISABLED_LEGACY_ENGINE":"ON","BUILD_TRAINING_TOOLS":"OFF","BUILD_TESTS":"OFF","OPENMP_BUILD":"OFF","USE_SYSTEM_ICU":"OFF","INSTALL_CONFIGS":"OFF","ENABLE_CCACHE":"OFF","ENABLE_NATIVE":"OFF","ENABLE_LTO":"OFF","BUILD_SHARED_LIBS":"OFF"}
             def flags(d):return ["-D"+k+"="+v for k,v in d.items()]
+            lept_patch=disable_leptonica_debug_process_api(root/"leptonica",report,leptonica_manifest_lines)
+            log("LEPTONICA DEBUG PROCESS HELPER DISABLED BY EXACT LOCAL PATCH "+lept_patch["patched_sha256"])
             step("leptonica-configure",base+["-S",root/"leptonica","-B",lb,"-DCMAKE_INSTALL_PREFIX="+str(prefix)]+flags(lf),buildenv,300)
             lc=cache_check(lb/"CMakeCache.txt",lf)
             check_hardening_cache(lc,["C"])
@@ -318,7 +354,8 @@ jobs:
             for rootdir,project in [(lb,"leptonica.vcxproj"),(tb,"libtesseract.vcxproj"),(tb,"tesseract.vcxproj")]:
              projects=list(rootdir.rglob(project));require(len(projects)==1,"ambiguous generated project "+project)
              copy_evidence(projects[0],report/project,5_000_000)
-            candidate_gate(info)
+            forbidden_process_imports=candidate_gate(info)
+            log("PE PROCESS-CREATION IMPORT GATE PASS; FORBIDDEN IMPORTS "+(",".join(forbidden_process_imports) or "NONE"))
             log("STATIC PE HARDENING GATE PASS; FULL RUNTIME CLOSURE AND TRUST OPEN")
             (report/"tesseract-quarantine.bin").write_bytes(exe)
             (report/"quarantine-sha256.txt").write_text(sha(exe)+"  tesseract-quarantine.bin\n",encoding="ascii")
