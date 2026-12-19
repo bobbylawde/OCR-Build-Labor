@@ -292,26 +292,26 @@ jobs:
             ("hStdOutput",ctypes.c_void_p),("hStdError",ctypes.c_void_p)]
           class PROCESS_INFORMATION(ctypes.Structure):
            _fields_=[("hProcess",ctypes.c_void_p),("hThread",ctypes.c_void_p),("dwProcessId",ctypes.c_ulong),("dwThreadId",ctypes.c_ulong)]
-          class MODULEENTRY32W(ctypes.Structure):
-           _fields_=[
-            ("dwSize",ctypes.c_ulong),("th32ModuleID",ctypes.c_ulong),("th32ProcessID",ctypes.c_ulong),
-            ("GlblcntUsage",ctypes.c_ulong),("ProccntUsage",ctypes.c_ulong),("modBaseAddr",ctypes.c_void_p),
-            ("modBaseSize",ctypes.c_ulong),("hModule",ctypes.c_void_p),("szModule",ctypes.c_wchar*256),
-            ("szExePath",ctypes.c_wchar*260)]
+          class LOAD_DLL_DEBUG_INFO(ctypes.Structure):
+           _fields_=[("hFile",ctypes.c_void_p),("lpBaseOfDll",ctypes.c_void_p),("dwProcessId",ctypes.c_ulong),
+                     ("dwThreadId",ctypes.c_ulong),("lpImageName",ctypes.c_void_p),("fUnicode",ctypes.c_ushort)]
+          class DEBUG_UNION(ctypes.Union):
+           _fields_=[("LoadDll",LOAD_DLL_DEBUG_INFO),("bytes",ctypes.c_ubyte*80)]
+          class DEBUG_EVENT(ctypes.Structure):
+           _fields_=[("dwDebugEventCode",ctypes.c_ulong),("dwProcessId",ctypes.c_ulong),("dwThreadId",ctypes.c_ulong),("u",DEBUG_UNION)]
           kernel=ctypes.WinDLL("kernel32.dll",use_last_error=True)
           CreateProcessW=kernel.CreateProcessW
           CreateProcessW.argtypes=[ctypes.c_wchar_p,ctypes.c_wchar_p,ctypes.c_void_p,ctypes.c_void_p,ctypes.c_int,ctypes.c_ulong,ctypes.c_void_p,ctypes.c_wchar_p,ctypes.POINTER(STARTUPINFOW),ctypes.POINTER(PROCESS_INFORMATION)]
           CreateProcessW.restype=ctypes.c_int
           ResumeThread=kernel.ResumeThread;ResumeThread.argtypes=[ctypes.c_void_p];ResumeThread.restype=ctypes.c_ulong
-          WaitForSingleObject=kernel.WaitForSingleObject;WaitForSingleObject.argtypes=[ctypes.c_void_p,ctypes.c_ulong];WaitForSingleObject.restype=ctypes.c_ulong
+          WaitForDebugEventEx=kernel.WaitForDebugEventEx
+          WaitForDebugEventEx.argtypes=[ctypes.POINTER(DEBUG_EVENT),ctypes.c_ulong];WaitForDebugEventEx.restype=ctypes.c_int
+          ContinueDebugEvent=kernel.ContinueDebugEvent
+          ContinueDebugEvent.argtypes=[ctypes.c_ulong,ctypes.c_ulong,ctypes.c_ulong];ContinueDebugEvent.restype=ctypes.c_int
+          GetFinalPathNameByHandleW=kernel.GetFinalPathNameByHandleW
+          GetFinalPathNameByHandleW.argtypes=[ctypes.c_void_p,ctypes.c_wchar_p,ctypes.c_ulong,ctypes.c_ulong];GetFinalPathNameByHandleW.restype=ctypes.c_ulong
           GetExitCodeProcess=kernel.GetExitCodeProcess;GetExitCodeProcess.argtypes=[ctypes.c_void_p,ctypes.POINTER(ctypes.c_ulong)];GetExitCodeProcess.restype=ctypes.c_int
           CloseHandle=kernel.CloseHandle
-          CreateToolhelp32Snapshot=kernel.CreateToolhelp32Snapshot
-          CreateToolhelp32Snapshot.argtypes=[ctypes.c_ulong,ctypes.c_ulong];CreateToolhelp32Snapshot.restype=ctypes.c_void_p
-          Module32FirstW=kernel.Module32FirstW
-          Module32FirstW.argtypes=[ctypes.c_void_p,ctypes.POINTER(MODULEENTRY32W)];Module32FirstW.restype=ctypes.c_int
-          Module32NextW=kernel.Module32NextW
-          Module32NextW.argtypes=[ctypes.c_void_p,ctypes.POINTER(MODULEENTRY32W)];Module32NextW.restype=ctypes.c_int
           env=os.environ.copy()
           for k in list(env):
            if k.upper() not in ("SYSTEMROOT","SYSTEMDRIVE","WINDIR","TEMP","TMP","PATHEXT","COMSPEC"):
@@ -322,36 +322,40 @@ jobs:
           command_buffer=ctypes.create_unicode_buffer(command)
           si=STARTUPINFOW();si.cb=ctypes.sizeof(si)
           pi=PROCESS_INFORMATION()
+          DEBUG_ONLY_THIS_PROCESS=0x00000002
           CREATE_SUSPENDED=0x00000004;CREATE_NO_WINDOW=0x08000000;CREATE_UNICODE_ENVIRONMENT=0x00000400
-          require(CreateProcessW(str(engine),command_buffer,None,None,False,CREATE_SUSPENDED|CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT,env_buffer,str(work),ctypes.byref(si),ctypes.byref(pi))!=0,"CreateProcessW candidate failed")
+          require(CreateProcessW(str(engine),command_buffer,None,None,False,DEBUG_ONLY_THIS_PROCESS|CREATE_SUSPENDED|CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT,env_buffer,str(work),ctypes.byref(si),ctypes.byref(pi))!=0,"CreateProcessW candidate failed")
           modules={}
-          def snapshot_modules():
-           snap=CreateToolhelp32Snapshot(0x00000008|0x00000010,pi.dwProcessId)
-           if not snap or snap==ctypes.c_void_p(-1).value:return
-           entry=MODULEENTRY32W();entry.dwSize=ctypes.sizeof(entry)
-           if Module32FirstW(snap,ctypes.byref(entry)):
-            while True:
-             path=P(entry.szExePath);key=str(path).lower()
-             if key not in modules:
-              try:
-               data=path.read_bytes()
-               modules[key]={ "name":path.name,"path":str(path),"size":len(data),"sha256":hashlib.sha256(data).hexdigest() }
-              except Exception:
-               modules[key]={ "name":path.name,"path":str(path),"size":None,"sha256":None }
-             if not Module32NextW(snap,ctypes.byref(entry)):break
-           CloseHandle(snap)
-          snapshot_modules()
           require(ResumeThread(pi.hThread)==1,"candidate resume failed")
           deadline=time.time()+15
-          wait=WAIT_TIMEOUT=0xFFFFFFFF
-          while True:
-           snapshot_modules()
-           wait=WaitForSingleObject(pi.hProcess,20)
-           if wait==0 or time.time()>=deadline:break
+          exit_seen=False
+          while time.time()<deadline:
+           ev=DEBUG_EVENT()
+           if not WaitForDebugEventEx(ctypes.byref(ev),200):continue
+           action=0x00010002
+           if ev.dwDebugEventCode==6:
+            dll=ev.u.LoadDll
+            if dll.hFile:
+             buf=ctypes.create_unicode_buffer(32768)
+             n=GetFinalPathNameByHandleW(dll.hFile,buf,32768,0)
+             if n and n<32768:
+              raw=buf.value
+              if raw.startswith("\\\\?\\"):raw=raw[4:]
+              path=P(raw);key=str(path).lower()
+              if key not in modules:
+               try:
+                data=path.read_bytes()
+                modules[key]={ "name":path.name,"path":str(path),"size":len(data),"sha256":hashlib.sha256(data).hexdigest() }
+               except Exception:
+                modules[key]={ "name":path.name,"path":str(path),"size":None,"sha256":None }
+             CloseHandle(dll.hFile)
+           elif ev.dwDebugEventCode==5:
+            exit_seen=True
+           require(ContinueDebugEvent(ev.dwProcessId,ev.dwThreadId,action)!=0,"debug continue failed")
+           if exit_seen:break
           code=ctypes.c_ulong(0xFFFFFFFF)
           require(GetExitCodeProcess(pi.hProcess,ctypes.byref(code))!=0,"candidate exit code unavailable")
-          if wait==WAIT_TIMEOUT and code.value==0xFFFFFFFF:
-           kernel.TerminateProcess(pi.hProcess,98)
+          require(exit_seen,"candidate debug exit event missing")
           require(code.value==0,"candidate exit nonzero code="+str(code.value))
           require(modules,"no dynamic module inventory")
           CloseHandle(pi.hThread);CloseHandle(pi.hProcess)
