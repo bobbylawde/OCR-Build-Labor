@@ -272,6 +272,15 @@ jobs:
               require(digest==meta["manifest"],"SHA256 source manifest mismatch")
               (report/(name+"-source-sha256.txt")).write_text(lines,encoding="ascii",newline="\n")
               log(f"{name} {meta['files']} regular files exact SHA256 tree manifest {digest}; NO SUBMODULES")
+              if name in ("tesseract", "leptonica"):
+               license_hashes={"tesseract":"d645695673349e3947e8e5ae42332d0ac3164cd7","leptonica":"87829abb5bbb00b55a107365da89e9a33f86c4250169e5a1e5588505be7d5806"}
+               repo=root/name
+               candidates=[p for p in repo.iterdir() if p.is_file() and re.match(r"^(LICENSE|LICENCE|COPYING)",p.name,re.I)]
+               matches=[p for p in candidates if sha(p.read_bytes())==license_hashes[name]]
+               require(len(matches)==1,"license text missing or ambiguous for "+name)
+               copy_evidence(matches[0],report/(name+"-license.txt"),2_000_000)
+               (report/(name+"-license-sha256.txt")).write_text(sha(matches[0].read_bytes())+"  "+matches[0].name+"\\n",encoding="ascii")
+               log(name.upper()+" LICENSE EXACT SHA256 PASS")
             require(b"if (nbytes > MaxArraySize)" in (root/"leptonica/src/bytearray.c").read_bytes(),"expected fixed source absent")
             if os.environ.get("BUILD_CANDIDATE","false")!="true":
              log("RESULT: SOURCE AND TOOLCHAIN PROBE PASS; NO OCR BUILD")
