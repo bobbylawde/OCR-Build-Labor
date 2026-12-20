@@ -40,6 +40,7 @@ jobs:
           try { $null = Read-Aia ([byte[]](0x30,0x01,0xff)) $false } catch { $rejected = $true }
           if (-not $rejected) { throw 'Malformed AIA accepted' }
           $rows = [System.Collections.Generic.List[object]]::new()
+          $leafInventory = [ordered]@{}
           $allBound = $true
           $allCertBound = $true
           $allOcsp = $true
@@ -57,17 +58,36 @@ jobs:
               if ($null -eq $sig.SignerCertificate) { throw 'Signer certificate absent' }
               $cert = $sig.SignerCertificate
               $row.signer_der_sha256 = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($cert.RawData)).ToLowerInvariant()
+              # A byte-identical historical leaf is independently identifiable by
+              # its SHA256 DER pin, even if the current module/chain is different.
+              # Inventory its encoded AIA only; no current trust claim.
+              $historical = @($pins | Where-Object { $_.signer_der_sha256 -ceq $row.signer_der_sha256 -and $_.chain[0] -ceq $cert.Thumbprint })
+              if ($historical.Count -gt 0 -and $row.signature_status -ceq 'Valid') {
+                $leafExt = @($cert.Extensions | Where-Object { $_.Oid.Value -ceq '1.3.6.1.5.5.7.1.1' })
+                if ($leafExt.Count -gt 1) { throw 'Duplicate leaf AIA extension' }
+                $leafAia = if ($leafExt.Count -eq 1) { Read-Aia $leafExt[0].RawData $leafExt[0].Critical } else { [ordered]@{ ocsp = @(); ca_issuers = @(); raw_sha256 = $null } }
+                $leafInventory[$row.signer_der_sha256] = [ordered]@{
+                  thumbprint = $cert.Thumbprint; source_module = $pin.name
+                  der_sha256 = $row.signer_der_sha256
+                  der_base64 = [Convert]::ToBase64String($cert.RawData)
+                  aia = $leafAia
+                  classification = 'EXACT_HISTORICAL_LEAF_METADATA_ONLY'
+                }
+              }
               if ($row.signer_der_sha256 -cne $pin.signer_der_sha256 -or $cert.Thumbprint -cne $pin.chain[0]) { throw 'Signer pin mismatch' }
               $chain = [System.Security.Cryptography.X509Certificates.X509Chain]::new()
               $chain.ChainPolicy.RevocationMode = [System.Security.Cryptography.X509Certificates.X509RevocationMode]::Online
               $chain.ChainPolicy.RevocationFlag = [System.Security.Cryptography.X509Certificates.X509RevocationFlag]::ExcludeRoot
               $chain.ChainPolicy.VerificationFlags = [System.Security.Cryptography.X509Certificates.X509VerificationFlags]::NoFlag
-              $chain.ChainPolicy.DisableCertificateDownloads = $true
+              # Permit normal Windows AIA issuer retrieval for the already
+              # DER-pinned signer; exact chain and strict status still required.
+              $chain.ChainPolicy.DisableCertificateDownloads = $false
               $chain.ChainPolicy.UrlRetrievalTimeout = [TimeSpan]::FromSeconds(30)
               $null = $chain.ChainPolicy.ApplicationPolicy.Add([System.Security.Cryptography.Oid]::new('1.3.6.1.5.5.7.3.3'))
               $row.online_chain_pass = $chain.Build($cert)
               $row.chain_status = @($chain.ChainStatus | ForEach-Object { [string]$_.Status })
               $observed = @($chain.ChainElements | ForEach-Object { $_.Certificate.Thumbprint })
+              $row.observed_chain = $observed
               if (($observed -join '|') -cne (@($pin.chain) -join '|')) { throw 'Exact chain mismatch' }
               for ($i=0; $i -lt $chain.ChainElements.Count; $i++) {
                 $c = $chain.ChainElements[$i].Certificate
@@ -114,6 +134,8 @@ jobs:
             all_protected_trace_bytes_bound = $allBound
             all_exact_certificates_bound = $allCertBound
             all_nonroot_have_ocsp_uri = if ($allCertBound) { $allOcsp } else { $null }
+            historical_leaf_inventory = @($leafInventory.Values)
+            distinct_expected_leaf_count = @($pins.signer_der_sha256 | Sort-Object -Unique).Count
             modules = $rows.ToArray()
           } | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath (Join-Path $evidence 'aia-inventory.json') -Encoding utf8
           Write-Host "AIA inventory: $status; no freshness or release decision"
