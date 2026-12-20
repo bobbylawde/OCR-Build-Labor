@@ -41,14 +41,17 @@ jobs:
           if (-not $rejected) { throw 'Malformed AIA accepted' }
           $rows = [System.Collections.Generic.List[object]]::new()
           $allBound = $true
+          $allCertBound = $true
           $allOcsp = $true
           foreach ($pin in $pins) {
-            $row = [ordered]@{ name = $pin.name; expected_sha256 = $pin.sha256; expected_signer_der_sha256 = $pin.signer_der_sha256; expected_chain = @($pin.chain); bound = $false; chain_elements = @(); error = $null }
+            $row = [ordered]@{ name = $pin.name; expected_sha256 = $pin.sha256; expected_signer_der_sha256 = $pin.signer_der_sha256; expected_chain = @($pin.chain); bound = $false; trace_bytes_match = $false; cert_bound = $false; chain_elements = @(); error = $null }
             $chain = $null
             try {
               $path = Join-Path ([Environment]::SystemDirectory) $pin.name
               $row.sha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
-              if ($row.sha256 -cne $pin.sha256) { throw 'System DLL bytes differ from protected trace' }
+              $row.trace_bytes_match = $row.sha256 -ceq $pin.sha256
+              # A different DLL can only supply an exact DER-pinned certificate for
+              # endpoint metadata. It can never count as a protected trace match.
               $sig = Get-AuthenticodeSignature -LiteralPath $path
               $row.signature_status = [string]$sig.Status
               if ($null -eq $sig.SignerCertificate) { throw 'Signer certificate absent' }
@@ -81,19 +84,24 @@ jobs:
                 }
               }
               $after = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
-              if ($after -cne $pin.sha256) { throw 'System DLL changed during diagnostic' }
+              if ($after -cne $row.sha256) { throw 'System DLL changed during diagnostic' }
               if ($row.signature_status -cne 'Valid' -or -not $row.online_chain_pass) { throw 'Online signature or chain status not valid; diagnostic only' }
-              $row.bound = $true
+              $row.cert_bound = $true
+              if ($row.trace_bytes_match) { $row.bound = $true } else {
+                $allBound = $false
+                $row.error = 'System DLL bytes differ from protected trace; exact certificate inventory only'
+              }
             } catch {
               $allBound = $false
+              $allCertBound = $false
               $row.error = $_.Exception.Message
             } finally {
               if ($null -ne $chain) { $chain.Dispose() }
               $rows.Add($row)
             }
           }
-          if ($rows.Count -ne 6) { $allBound = $false }
-          $status = if (-not $allBound) { 'INCOMPLETE_BINDING_OR_ONLINE_STATUS_FAIL_CLOSED' } elseif ($allOcsp) { 'ALL_NONROOT_HAVE_OCSP_URI_DIAGNOSTIC_ONLY' } else { 'MISSING_OCSP_URI_FOR_ONE_OR_MORE_NONROOT_DIAGNOSTIC_ONLY' }
+          if ($rows.Count -ne 6) { $allBound = $false; $allCertBound = $false }
+          $status = if (-not $allCertBound) { 'INCOMPLETE_CERTIFICATE_BINDING_FAIL_CLOSED' } elseif (-not $allBound) { 'CERTIFICATE_INVENTORY_ONLY_DLL_BYTES_DIFFER_FAIL_CLOSED' } elseif ($allOcsp) { 'ALL_NONROOT_HAVE_OCSP_URI_DIAGNOSTIC_ONLY' } else { 'MISSING_OCSP_URI_FOR_ONE_OR_MORE_NONROOT_DIAGNOSTIC_ONLY' }
           [ordered]@{
             classification = 'DIAGNOSTIC_ONLY_NO_OCR_NO_RELEASE'
             commit = $env:GITHUB_SHA
@@ -103,6 +111,9 @@ jobs:
             explicit_ocsp_fetch_performed = $false
             parser_controls = 'PASS'
             status = $status
+            all_protected_trace_bytes_bound = $allBound
+            all_exact_certificates_bound = $allCertBound
+            all_nonroot_have_ocsp_uri = if ($allCertBound) { $allOcsp } else { $null }
             modules = $rows.ToArray()
           } | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath (Join-Path $evidence 'aia-inventory.json') -Encoding utf8
           Write-Host "AIA inventory: $status; no freshness or release decision"
